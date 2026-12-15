@@ -4,6 +4,7 @@ import re
 import os
 import io
 import tempfile
+from pathlib import Path
 import pandas as pd
 from collections import Counter
 from wordcloud import WordCloud
@@ -14,8 +15,8 @@ from textblob import TextBlob
 
 # NLTK safe import
 import nltk
-# NOTE: adjust this path if your nltk_data is located elsewhere
-nltk.data.path.append(r"C:\Users\Arjun\PycharmProjects\whatsappchat\nltk_data")
+BASE_DIR = Path(__file__).resolve().parent
+nltk.data.path.insert(0, str(BASE_DIR / "nltk_data"))
 from nltk.tokenize import sent_tokenize, word_tokenize
 from nltk.corpus import stopwords
 
@@ -27,30 +28,45 @@ def analyze_text(raw):
     """
     Parse WhatsApp export text and return analytics dictionary.
     """
-    text = preprocess(raw)
-
-    # Pattern: 12/31/20, 11:59 PM - Name: message
-    pattern = r'^(\d{1,2}/\d{1,2}/\d{2,4}),\s*(\d{1,2}:\d{2}\s*[APMapm]{2})\s*-\s*([^:]+):\s*(.*)$'
+    text = preprocess(raw).translate(str.maketrans({
+        "\u00a0": " ", "\u202f": " ", "\u200e": None,
+        "\u200f": None, "\ufeff": None, "\u202a": None,
+        "\u202c": None, "\u2066": None, "\u2069": None,
+    }))
+    header = re.compile(
+        r"^\[?(\d{1,4}[./-]\d{1,2}[./-]\d{1,4}),?\s+"
+        r"(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?)"
+        r"\]?(?:\s*[-–—]\s*|\s+)(.*)$", re.IGNORECASE
+    )
     messages = []
-
+    active = False
     for line in text.splitlines():
-        line = line.strip()
-        match = re.match(pattern, line)
+        match = header.match(line.strip())
         if match:
-            date_str, time_str, user, msg = match.groups()
-            messages.append([date_str, time_str, user.strip(), msg])
-        else:
-            # continuation of previous message
-            if messages:
-                messages[-1][3] += " " + line
+            date_str, time_str, body = match.groups()
+            user, sep, msg = body.partition(": ")
+            active = bool(sep and user.strip())
+            if active:
+                messages.append([date_str, time_str, user.strip(), msg])
+        elif active:
+            messages[-1][3] += "\n" + line
 
     if not messages:
-        return {"error": "Chat format not recognized. Upload original WhatsApp export (.txt)."}
+        return {"error": "Chat format not recognized. Upload original WhatsApp export (.txt) containing messages."}
 
     df = pd.DataFrame(messages, columns=["date", "time", "user", "message"])
-
-    # Convert to datetime (best-effort)
-    df["datetime"] = pd.to_datetime(df["date"] + " " + df["time"], errors="coerce")
+    # Prefer Indian date order; infer US order when an unambiguous date exists.
+    parts = df["date"].str.extract(r"^(\d{1,4})[./-](\d{1,2})[./-](\d{1,4})$")
+    us_order = ((parts[1].astype(int) > 12) & (parts[0].str.len() <= 2)).any()
+    def parse_date(row):
+        date = row["date"]
+        time = re.sub(r"([ap])\.?m\.?$", r"\1m", row["time"], flags=re.I)
+        return pd.to_datetime(date + " " + time, format="mixed",
+                              dayfirst=not us_order and len(re.split(r"[./-]", date)[0]) != 4,
+                              errors="coerce")
+    df["datetime"] = pd.to_datetime(df.apply(parse_date, axis=1))
+    if not df["datetime"].notna().any():
+        return {"error": "Messages found, but dates could not be parsed."}
 
     # Derived columns
     df["only_date"] = df["datetime"].dt.date
@@ -73,9 +89,9 @@ def analyze_text(raw):
     daily_timeline   = df.groupby("only_date").size().reset_index(name="count")
 
     # Busiest
-    most_busy_day   = df["day_name"].value_counts().reset_index().rename(columns={"index": "day", "day_name": "count"})
-    most_busy_month = df["month"].value_counts().reset_index().rename(columns={"index": "month", "month": "count"})
-    most_busy_users = df["user"].value_counts().reset_index().rename(columns={"index": "user", "user": "messages"})
+    most_busy_day = df["day_name"].value_counts().rename_axis("day").reset_index(name="count")
+    most_busy_month = df["month"].value_counts().rename_axis("month").reset_index(name="count")
+    most_busy_users = df["user"].value_counts().rename_axis("user").reset_index(name="messages")
 
     # Emoji analysis
     all_emojis = []
@@ -85,11 +101,14 @@ def analyze_text(raw):
 
     # Wordcloud image (bytes)
     text_blob = " ".join(df["message"].astype(str).tolist())
-    wc = WordCloud(width=800, height=400, background_color="white").generate(text_blob)
-    buf = io.BytesIO()
-    wc.to_image().save(buf, format="PNG")
-    buf.seek(0)
-    wordcloud_bytes = buf.getvalue()
+    wordcloud_bytes = None
+    try:
+        wc = WordCloud(width=800, height=400, background_color="white").generate(text_blob)
+        buf = io.BytesIO()
+        wc.to_image().save(buf, format="PNG")
+        wordcloud_bytes = buf.getvalue()
+    except ValueError:
+        pass
 
     # Common words
     words = []
@@ -141,19 +160,25 @@ def summarize_text(text, max_sentences=4):
     if not isinstance(text, str) or not text.strip():
         return ""
 
-    sentences = sent_tokenize(text)
+    try:
+        sentences = sent_tokenize(text)
+    except LookupError:
+        sentences = re.split(r"(?<=[.!?])\s+", text.strip())
     if len(sentences) <= max_sentences:
         return " ".join(sentences)
 
-    stop_words = set(stopwords.words("english"))
+    try:
+        stop_words = set(stopwords.words("english"))
+    except LookupError:
+        stop_words = set()
     freq = {}
-    for word in word_tokenize(text.lower()):
+    for word in word_tokenize(text.lower(), preserve_line=True):
         if word.isalpha() and word not in stop_words:
             freq[word] = freq.get(word, 0) + 1
 
     scored = []
     for sent in sentences:
-        score = sum(freq.get(w, 0) for w in word_tokenize(sent.lower()))
+        score = sum(freq.get(w, 0) for w in word_tokenize(sent.lower(), preserve_line=True))
         scored.append((sent, score))
 
     top = sorted(scored, key=lambda x: x[1], reverse=True)[:max_sentences]
@@ -233,8 +258,8 @@ def export_report_pdf(report, selected_user="Overall", output_path=None):
     pdf.set_auto_page_break(True, margin=15)
 
     # font files expected
-    sans_path = os.path.join("fonts", "NotoSans-Regular.ttf")
-    emoji_path = os.path.join("fonts", "NotoEmoji-Regular.ttf")
+    sans_path = str(BASE_DIR / "fonts" / "NotoSans-Regular.ttf")
+    emoji_path = str(BASE_DIR / "fonts" / "NotoEmoji-Regular.ttf")
 
     if not os.path.exists(sans_path):
         raise FileNotFoundError("Missing font file: fonts/NotoSans-Regular.ttf")

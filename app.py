@@ -101,7 +101,7 @@ try:
     col1, col2, col3 = st.columns([1, 3, 1])
 
     with col2:
-        st.image(image, use_container_width=True)
+        st.image(image,width="stretch")
   # FIXED
 
 except:
